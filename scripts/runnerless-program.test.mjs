@@ -10,12 +10,33 @@ const source = stripTypeScriptTypes(readFileSync(new URL('../.runnerless-ci.ts',
   .replace(/^import\s*\{[\s\S]*?\}\s*from\s*"runnerless\/v1";\s*/, '')
   .replace(/^export function /gm, 'function ');
 
-class Json {
-  constructor(value) { this.value = value; }
-  get(key) { return new Json(this.value?.[key] ?? null); }
-  string() { return typeof this.value === 'string' ? this.value : ''; }
-  isNull() { return this.value === null; }
-  get json() { return JSON.stringify(this.value); }
+const REVIEW_EVENTS = [
+  'pull_request', 'pull_request_review', 'pull_request_review_comment',
+  'pull_request_review_thread', 'issue_comment', 'check_run',
+];
+
+class Delivery {
+  constructor(raw) {
+    this.event = typeof raw.event === 'string' ? raw.event : '';
+    this.action = typeof raw.action === 'string' ? raw.action : '';
+    this.head = typeof raw.head === 'string' ? raw.head : '';
+    this.base = typeof raw.base === 'string' ? raw.base : '';
+    this.headRef = typeof raw.headRef === 'string' ? raw.headRef : '';
+    this.baseRef = typeof raw.baseRef === 'string' ? raw.baseRef : '';
+    this.pullNumber = raw.pullNumber == null ? 0 : raw.pullNumber;
+    this.state = typeof raw.state === 'string' ? raw.state : '';
+    this.workflowPath = typeof raw.workflowPath === 'string' ? raw.workflowPath : '';
+    this.conclusion = typeof raw.conclusion === 'string' ? raw.conclusion : '';
+  }
+  is(event) { return this.event === event; }
+  isPullRequest() { return this.pullNumber !== 0; }
+  isOpenPullRequest() { return this.pullNumber !== 0 && this.state === 'open'; }
+  isDefaultBranch() { return this.pullNumber === 0 && this.headRef.length > 0 && this.headRef === this.baseRef; }
+  isCompletion() { return this.event === 'runnerless_completion'; }
+  workflowRunSucceeded(workflowPath) {
+    return this.event === 'workflow_run' && this.action === 'completed'
+      && this.workflowPath === workflowPath && this.conclusion === 'success';
+  }
 }
 
 function execute(details, version = '0.4.1', releasePublished = true) {
@@ -29,35 +50,64 @@ function execute(details, version = '0.4.1', releasePublished = true) {
     constructor(tag, version) { this.tag = tag; this.version = version; this.packages = []; }
     add(name, asset) { this.packages.push([name, asset]); return this; }
   }
-  const stage = (operation, request) => {
+  const checks = { report: (name, passed, summary) => calls.push({ operation: 'check', name, passed, summary }) };
+  const reviews = { evaluate: () => ({ state: 'success', summary: 'clean' }) };
+  const stage = (op, request) => {
     const reference = `op:${request.key}`;
-    calls.push({ operation, key: request.key, dependencies: [...request.dependencies] });
+    calls.push({ operation: op, key: request.key, dependencies: [...request.dependencies] });
     return reference;
   };
+  const workflow = () => {
+    const handlers = [];
+    return {
+      titlePolicy() { return this; },
+      use(recipe) { recipe.apply(this); return this; },
+      releasePlease() { return this; },
+      codexReview(checkName = 'Codex review', id = 'codex-review') {
+        handlers.push({
+          id,
+          events: REVIEW_EVENTS,
+          fn: d => {
+            if (!d.isOpenPullRequest()) return;
+            const review = reviews.evaluate();
+            checks.report(checkName, review.state === 'success', review.summary);
+          },
+        });
+        return this;
+      },
+      on(id, events, fn) {
+        handlers.push({ id, events: [...events], fn });
+        return this;
+      },
+      configure() {
+        for (const h of handlers) declarations.push({ id: h.id, events: [...h.events] });
+      },
+      run() {
+        const delivery = new Delivery(details);
+        for (const h of handlers) {
+          if (h.events.includes(delivery.event)) h.fn(delivery);
+        }
+      },
+    };
+  };
   vm.runInNewContext(source + '\nconfigure(); run();', {
-    workflow: () => ({ releasePlease() { return this; }, configure() {}, run() {} }),
-    configuration: {
-      titlePolicy() {},
-      workflow: (id, events) => declarations.push({ id, events: [...events] }),
-    },
-    event: { details: () => new Json(details) },
+    workflow,
+    release: { please: () => ({ apply(wf) { wf.releasePlease(); } }) },
     releases: {
       finalize: request => stage('finalize', request),
       propose: request => stage('propose', request),
     },
-    OperationRequest,
+    operation: key => new OperationRequest(key),
     RegistryPublishRequest,
-    OperationRef: class { constructor(ref) { this.ref = ref; } },
-    jobs: { lookup: () => ({ ok: false }) },
-    checks: { report: (name, passed, summary) => calls.push({ operation: 'check', name, passed, summary }) },
-    reviews: { evaluate: () => ({ state: 'success', summary: 'clean' }) },
+    jobs: { find: () => ({ found: false, status: '', succeeded: () => false, error: () => '', describe: () => '' }) },
+    checks,
     repo: { readText: (path, ref) => {
       calls.push({ operation: 'read', path, ref });
       return path === 'version.txt' ? `${version}\n` : 'name = "ubusd"';
     } },
     packages: {
       releasePublished: () => releasePublished,
-      crates: (operation, request) => calls.push({ operation: 'crates', key: operation.key,
+      crates: (op, request) => calls.push({ operation: 'crates', key: op.key,
         tag: request.tag, version: request.version, packages: request.packages }),
     },
   });
