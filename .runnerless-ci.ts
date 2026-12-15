@@ -1,64 +1,37 @@
 import {
-  workflow, configuration, event, repo, packages, checks, jobs, reviews, releases,
-  OperationRef, OperationRequest, RegistryPublishRequest, WriteResult,
+  checks, Delivery, jobs, operation, packages, RegistryPublishRequest,
+  release, releases, repo, workflow,
 } from "runnerless/v1";
 
-const program = workflow().releasePlease();
+const program = workflow()
+  .titlePolicy()
+  .use(release.please())
+  .codexReview()
+  .on("crate-publishing", ["workflow_run", "runnerless_completion"], publishCrates);
 
-export function configure(): void {
-  configuration.titlePolicy();
-  program.configure();
-  configuration.workflow("crate-publishing", ["workflow_run", "runnerless_completion"]);
-  configuration.workflow("codex-review", [
-    "pull_request", "pull_request_review", "pull_request_review_comment",
-    "pull_request_review_thread", "issue_comment", "check_run",
-  ]);
-}
+export function configure(): void { program.configure(); }
+export function run(): void { program.run(); }
 
-export function run(): void {
-  program.run();
-  const details = event.details();
-  const name = details.get("event").string();
-  if (name == "pull_request" || name == "pull_request_review"
-    || name == "pull_request_review_comment" || name == "pull_request_review_thread"
-    || name == "issue_comment" || name == "check_run") {
-    if (details.get("pullNumber").isNull() || details.get("state").string() != "open") return;
-    // The host binds trusted evidence to the current head activation. A stale
-    // verdict, unresolved thread, or newer unanswered request cannot pass.
-    const review = reviews.evaluate();
-    checks.report("Codex review", review.state == "success", review.summary);
-    return;
-  }
-  if (name == "runnerless_completion") {
-    const result = jobs.lookup<WriteResult>(new OperationRef<WriteResult>("op:publish-ubus-zero"));
-    if (result.ok) {
-      const value = result.value;
-      checks.report("crates-ubus-zero", value.get("status").string() == "succeeded"
-        && value.get("value").get("failed").json == "false",
-        "crates.io publication: " + value.get("status").string() + " " + value.get("value").get("error").string());
-    }
+function publishCrates(d: Delivery): void {
+  if (d.isCompletion()) {
+    const job = jobs.find("publish-ubus-zero");
+    if (job.found) checks.report("crates-ubus-zero", job.succeeded(), "crates.io publication: " + job.describe());
     return;
   }
   // A completed main build can recover a delayed push delivery. Reuse the
   // recipe's operation refs so its completion handler reports the outcome.
-  if (name == "workflow_run" && details.get("action").string() == "completed"
-    && details.get("workflowPath").string() == ".github/workflows/ci.yml"
-    && details.get("conclusion").string() == "success"
-    && details.get("pullNumber").isNull()
-    && details.get("headRef").string() != ""
-    && details.get("headRef").string() == details.get("baseRef").string()) {
-    const finalize = releases.finalize(new OperationRequest("release-finalize"));
-    releases.propose(new OperationRequest("release-propose").after(finalize));
+  if (d.workflowRunSucceeded(".github/workflows/ci.yml") && d.isDefaultBranch()) {
+    const finalize = releases.finalize(operation("release-finalize"));
+    releases.propose(operation("release-propose").after(finalize));
     return;
   }
-  if (name != "workflow_run"
-    || details.get("action").string() != "completed"
-    || details.get("workflowPath").string() != ".github/workflows/publish-release.yml") return;
-  if (details.get("conclusion").string() != "success") {
+  if (!d.is("workflow_run") || d.action != "completed"
+    || d.workflowPath != ".github/workflows/publish-release.yml") return;
+  if (d.conclusion != "success") {
     checks.report("Crate publishing trigger", false, "The release-asset workflow did not succeed.");
     return;
   }
-  const tag = details.get("headRef").string();
+  const tag = d.headRef;
   if (!tag.startsWith("ubus-zero-v")) {
     checks.report("Crate publishing trigger", false, "The release-asset workflow did not run on a ubus-zero release tag.");
     return;
@@ -81,7 +54,7 @@ export function run(): void {
     request.add("ubusd", "ubusd-" + version + ".cargo-upload")
       .add("ubus-client", "ubus-client-" + version + ".cargo-upload");
   }
-  packages.crates(new OperationRequest("publish-ubus-zero"), request);
+  packages.crates(operation("publish-ubus-zero"), request);
   checks.report("Crate publishing trigger", true,
     "Publication requested for " + tag + ". See crates-ubus-zero for the registry outcome.");
 }
