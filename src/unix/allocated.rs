@@ -309,19 +309,15 @@ impl Transport for UnixUbusTransport {
                 "outbound frame exceeds maximum length",
             ));
         }
-        let descriptor = if matches!(frame.hdr.ty, MsgType::Status | MsgType::Invoke) {
-            self.outgoing_fd.take()
-        } else {
-            None
-        };
+        let attach_fd = matches!(frame.hdr.ty, MsgType::Status | MsgType::Invoke);
         let fallback_deadline =
             clock_now_ns(DeadlineClock::Monotonic).saturating_add(DEFAULT_SEND_TIMEOUT_NS);
         let mut sent = 0;
         let result = (|| {
             while sent < bytes.len() {
                 self.check_deadline()?;
-                let write_res = if sent == 0 {
-                    if let Some(fd) = descriptor.as_ref() {
+                let write_res = if sent == 0 && attach_fd {
+                    if let Some(fd) = self.outgoing_fd.as_ref() {
                         let mut storage =
                             [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
                         let mut control = SendAncillaryBuffer::new(&mut storage);
@@ -343,7 +339,12 @@ impl Transport for UnixUbusTransport {
                 };
                 match write_res {
                     Ok(0) => return Err(UbusError::Closed),
-                    Ok(n) => sent += n,
+                    Ok(n) => {
+                        if sent == 0 && attach_fd {
+                            self.outgoing_fd = None;
+                        }
+                        sent += n;
+                    }
                     Err(Errno::INTR) => continue,
                     Err(Errno::AGAIN) => {
                         if self.deadline.is_none()
@@ -425,6 +426,7 @@ impl Transport for UnixUbusTransport {
                 RECV_CLOEXEC,
             ) {
                 Ok(msg) => {
+                    let ctrunc = msg.flags.contains(ReturnFlags::CTRUNC);
                     // Take ownership of every delivered descriptor before any
                     // early return so extras close on drop instead of leaking.
                     let mut misplaced = false;
@@ -434,6 +436,10 @@ impl Transport for UnixUbusTransport {
                             continue;
                         };
                         for fd in fds {
+                            if ctrunc {
+                                drop(fd);
+                                continue;
+                            }
                             if let Err(err) = mark_received(&fd) {
                                 cloexec_err.get_or_insert(err);
                                 drop(fd);
@@ -447,25 +453,28 @@ impl Transport for UnixUbusTransport {
                             }
                         }
                     }
-                    if let Some(err) = cloexec_err {
+                    if ctrunc {
+                        // Consume the complete frame before surfacing truncation
+                        // so its payload never becomes the next frame header,
+                        // even when the kernel also delivered partial rights.
                         self.pending_rx_fd = None;
-                        self.rx_buf.clear();
-                        return Err(io_error("fcntl", err));
-                    }
-                    if misplaced {
-                        self.pending_rx_fd = None;
-                        self.rx_buf.clear();
-                        return Err(UbusError::Malformed("misplaced ubus FD"));
+                        self.rx_truncated = true;
+                    } else {
+                        if let Some(err) = cloexec_err {
+                            self.pending_rx_fd = None;
+                            self.rx_buf.clear();
+                            return Err(io_error("fcntl", err));
+                        }
+                        if misplaced {
+                            self.pending_rx_fd = None;
+                            self.rx_buf.clear();
+                            return Err(UbusError::Malformed("misplaced ubus FD"));
+                        }
                     }
                     if msg.bytes == 0 {
                         self.pending_rx_fd = None;
                         self.rx_buf.clear();
                         return Err(UbusError::Closed);
-                    }
-                    if msg.flags.contains(ReturnFlags::CTRUNC) {
-                        // Consume the complete frame before surfacing truncation
-                        // so its payload never becomes the next frame header.
-                        self.rx_truncated = true;
                     }
                     if self.rx_buf.len().saturating_add(msg.bytes) > MAX_MSG_LEN + HEADER_SIZE {
                         self.pending_rx_fd = None;
@@ -859,6 +868,38 @@ mod tests {
         assert!(!receiver.take_descriptor_truncated());
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn kernel_ctrunc_with_many_fds_closes_all_and_preserves_frame_boundary() {
+        let (mut sender, mut receiver) = transport_pair(true);
+        let (reader, writer) = pipe();
+        let rights = alloc::vec![writer.as_fd(); 160];
+        let mut storage = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(160))];
+        let mut control = SendAncillaryBuffer::new(&mut storage);
+        assert!(control.push(SendAncillaryMessage::ScmRights(&rights)));
+        let frame1 = Codec::write_frame(&status(1));
+        let sent = sendmsg(
+            sender.as_fd(),
+            &[IoSlice::new(&frame1)],
+            &mut control,
+            super::super::NO_SIGPIPE,
+        )
+        .unwrap();
+        assert_eq!(sent, frame1.len());
+        drop(writer);
+        sender.send(&status(2)).unwrap();
+
+        assert_eq!(receiver.recv().unwrap().unwrap().hdr.seq, 1);
+        assert!(receiver.take_descriptor_truncated());
+        assert!(!receiver.has_incoming_fd());
+        assert!(
+            writers_closed(&reader),
+            "truncated descriptors must all be closed"
+        );
+        assert_eq!(receiver.recv().unwrap().unwrap().hdr.seq, 2);
+        assert!(!receiver.take_descriptor_truncated());
+    }
+
     #[test]
     fn oversized_declared_frames_are_rejected_without_buffering_them() {
         let (sender, mut receiver) = transport_pair(true);
@@ -934,5 +975,28 @@ mod tests {
         assert_eq!(actual, expected);
         peer.write_all(&expected).unwrap();
         assert_eq!(transport.recv().unwrap(), Some(frame));
+    }
+
+    #[test]
+    fn zero_byte_send_timeout_preserves_staged_descriptor_for_retry() {
+        let (mut sender, mut receiver) = transport_pair(true);
+        let (reader, writer) = pipe();
+        sender.set_outgoing_fd(Some(writer));
+        sender.set_deadline(Some(Duration::ZERO));
+        assert!(matches!(
+            sender.send(&status(11)),
+            Err(UbusError::Timeout("transport"))
+        ));
+
+        sender.set_deadline(None);
+        sender.send(&status(11)).unwrap();
+        let frame = receiver.recv().unwrap().unwrap();
+        assert_eq!(frame.hdr.seq, 11);
+        let delivered = receiver
+            .take_incoming_fd()
+            .expect("staged fd survives zero-byte timeout");
+        assert!(!writers_closed(&reader));
+        drop(delivered);
+        assert!(writers_closed(&reader));
     }
 }
