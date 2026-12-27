@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.6.0](https://github.com/no-std-rs/ubus-zero/compare/ubus-zero-v0.5.0...ubus-zero-v0.6.0) (2026-12-27)
+
+
+### Features
+
+* **unix:** add from_fd, SCM_RIGHTS FD passing, wait_for_frame, and boottime deadlines ([#57](https://github.com/no-std-rs/ubus-zero/issues/57)) ([3bae37f](https://github.com/no-std-rs/ubus-zero/commit/3bae37f49ea0deb6ad19cd48a54c5d52a21a82ee))
+* **ubusd:** support no_std library builds and Config::owner_uid private-owner ACL ([#56](https://github.com/no-std-rs/ubus-zero/issues/56)) ([14aa243](https://github.com/no-std-rs/ubus-zero/commit/14aa2437ce40b06267ac2926c3a55f6012edb59f))
+
 ## [0.5.0](https://github.com/no-std-rs/ubus-zero/compare/ubus-zero-v0.4.2...ubus-zero-v0.5.0) (2026-10-25)
 
 
