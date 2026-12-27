@@ -14,11 +14,19 @@
 //! 5. drains tx buffers, re-arming POLLOUT for any peer that
 //!    short-wrote.
 
-use std::collections::{HashSet, VecDeque};
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-use std::ffi::CStr;
-use std::io;
-use std::mem::MaybeUninit;
+use alloc::borrow::ToOwned;
+use alloc::collections::{BTreeSet, VecDeque};
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use alloc::ffi::CString;
+use alloc::format;
+use alloc::string::{String, ToString};
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+use alloc::vec;
+use alloc::vec::Vec;
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+use core::ffi::CStr;
+use core::mem::MaybeUninit;
 
 #[cfg(any(test, not(any(target_os = "linux", target_os = "android"))))]
 use rustix::event::{poll, PollFd};
@@ -59,6 +67,10 @@ pub struct Config {
     /// chmod for the bound socket. `0o666` matches real ubusd so
     /// unprivileged peers (luci, hotplug scripts) can connect.
     pub socket_mode: u32,
+    /// Opt-in owner UID for a `0o600` private application broker. Must match
+    /// the broker's effective UID; all other non-root peers retain normal ACL
+    /// checks and NSS credential resolution.
+    pub owner_uid: Option<u32>,
     /// listen(2) backlog. 64 matches OpenWrt's default.
     pub backlog: u32,
     /// Optional ACL directory. No directory keeps the ACL gate active with
@@ -83,6 +95,7 @@ impl Default for Config {
         Self {
             socket_path: "/var/run/ubus.sock".into(),
             socket_mode: 0o666,
+            owner_uid: None,
             backlog: 64,
             acl_dir: None,
             #[cfg(feature = "testing")]
@@ -130,19 +143,17 @@ impl core::fmt::Display for BrokerError {
     }
 }
 
-impl std::error::Error for BrokerError {}
+impl core::error::Error for BrokerError {}
 
 impl From<rustix::io::Errno> for BrokerError {
     fn from(e: rustix::io::Errno) -> Self {
-        // io::Error::from_raw_os_error renders the human-readable
-        // strerror string ("Address already in use") rather than the
-        // raw errno number, which is much more useful for log triage.
-        BrokerError::Io(io::Error::from_raw_os_error(e.raw_os_error()).to_string())
+        BrokerError::Io(crate::format_errno(e))
     }
 }
 
-impl From<io::Error> for BrokerError {
-    fn from(e: io::Error) -> Self {
+#[cfg(feature = "std")]
+impl From<std::io::Error> for BrokerError {
+    fn from(e: std::io::Error) -> Self {
         BrokerError::Io(format!("{e}"))
     }
 }
@@ -153,10 +164,7 @@ impl BrokerError {
     /// enough to know whether `socket`, `bind`, or `listen` produced
     /// it. Mirrors the `io_err("op", e)` pattern in `unix_sock.rs`.
     fn op(op: &'static str, e: rustix::io::Errno) -> Self {
-        BrokerError::Io(format!(
-            "{op}: {}",
-            io::Error::from_raw_os_error(e.raw_os_error())
-        ))
+        BrokerError::Io(format!("{op}: {}", crate::format_errno(e)))
     }
 }
 
@@ -175,14 +183,14 @@ pub struct Broker {
     /// peer-ids queued for close at the end of the current
     /// `poll_once`. Drained at iteration end so dispatch isn't
     /// iterating over a peer set that's mutating under it.
-    pending_close: HashSet<PeerId>,
+    pending_close: BTreeSet<PeerId>,
     /// Reusable scratch for `poll_once`. Cleared and refilled each
     /// tick so the steady-state allocation count is zero.
     #[cfg(any(test, not(any(target_os = "linux", target_os = "android"))))]
     live_ids_buf: Vec<PeerId>,
     #[cfg(any(target_os = "linux", target_os = "android"))]
     poller: crate::poller::Poller,
-    tx_ready: HashSet<PeerId>,
+    tx_ready: BTreeSet<PeerId>,
     peer_revents_buf: Vec<(PeerId, PollFlags)>,
     /// Reused across peers. Grow only for a declared frame body, capped at
     /// 64 KiB, so large messages do not require one syscall per 4 KiB.
@@ -199,11 +207,21 @@ impl Broker {
     /// poll loop's accept(2) returns AGAIN cleanly when no client is
     /// pending.
     pub fn bind(config: Config) -> Result<Self, BrokerError> {
-        let acl_load = config
+        if let Some(uid) = config.owner_uid {
+            if config.socket_mode != 0o600 || uid != rustix::process::geteuid().as_raw() {
+                return Err(BrokerError::Io(
+                    "private broker owner must match effective UID and use mode 0600".into(),
+                ));
+            }
+        }
+        let mut acl_load = config
             .acl_dir
             .as_deref()
             .map(AclRegistry::load_dir)
             .unwrap_or_default();
+        if let Some(uid) = config.owner_uid {
+            acl_load.registry.grant_private_owner(uid);
+        }
         // No stale socket is the happy path. Anything else
         // (EACCES wrong-owner, EISDIR if a directory exists at the
         // path) will surface downstream as a confusing EADDRINUSE on
@@ -213,7 +231,7 @@ impl Broker {
                 log::warn!(
                     "ubusd: pre-bind unlink {} failed: {}; bind() may now fail",
                     config.socket_path,
-                    io::Error::from_raw_os_error(e.raw_os_error()),
+                    crate::format_errno(e),
                 );
             }
         }
@@ -246,12 +264,12 @@ impl Broker {
             acl_sequence: u32::from(acl_load.had_candidates),
             wake_pipe: None,
             shutdown: false,
-            pending_close: HashSet::new(),
+            pending_close: BTreeSet::new(),
             #[cfg(any(test, not(any(target_os = "linux", target_os = "android"))))]
             live_ids_buf: Vec::new(),
             #[cfg(any(target_os = "linux", target_os = "android"))]
             poller,
-            tx_ready: HashSet::new(),
+            tx_ready: BTreeSet::new(),
             peer_revents_buf: Vec::new(),
             rx_scratch: vec![0; 4096],
             tx_scratch: Vec::with_capacity(4096),
@@ -356,13 +374,15 @@ impl Broker {
         }
         self.tx_ready
             .extend(self.peer_revents_buf.iter().map(|(id, _)| *id));
-        let mut ready = std::mem::take(&mut self.tx_ready);
-        for id in ready.drain() {
+        let mut ready = core::mem::take(&mut self.tx_ready);
+        while let Some(id) = ready.pop_first() {
             self.drain_tx(id);
             self.sync_write_interest(id);
         }
         self.tx_ready = ready;
-        let to_close: Vec<PeerId> = self.pending_close.drain().collect();
+        let to_close: Vec<PeerId> = core::mem::take(&mut self.pending_close)
+            .into_iter()
+            .collect();
         for id in to_close {
             self.close_peer(id);
         }
@@ -489,7 +509,12 @@ impl Broker {
             .as_deref()
             .map(AclRegistry::load_dir)
             .unwrap_or_default();
-        let (acl, bump_sequence) = apply_reload(core::mem::take(&mut self.acl), acl_load);
+        let (mut acl, bump_sequence) = apply_reload(core::mem::take(&mut self.acl), acl_load);
+        if bump_sequence {
+            if let Some(uid) = self.config.owner_uid {
+                acl.grant_private_owner(uid);
+            }
+        }
         self.acl = acl;
         if bump_sequence {
             self.acl_sequence = self.acl_sequence.wrapping_add(1);
@@ -512,7 +537,7 @@ impl Broker {
         loop {
             match crate::net::accept_nonblock_cloexec(&self.listen_fd) {
                 Ok(fd) => {
-                    let credentials = accepted_peer_cred(&fd);
+                    let credentials = accepted_peer_cred(&fd, self.config.owner_uid);
                     #[cfg(feature = "testing")]
                     let peer_uid_override = self.config.peer_uid_override;
                     #[cfg(not(feature = "testing"))]
@@ -527,6 +552,9 @@ impl Broker {
                     }
                     #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
                     let (uid, gid, user, group, extra_gids) = match credentials {
+                        PeerCredentials::PrivateOwner { uid, gid } => {
+                            (Some(uid), Some(gid), None, None, Vec::new())
+                        }
                         PeerCredentials::Resolved {
                             uid,
                             gid,
@@ -627,12 +655,12 @@ impl Broker {
             return;
         };
         if peer.rx_buf.capacity() == 0 {
-            std::mem::swap(&mut peer.rx_buf, &mut self.rx_spare);
+            core::mem::swap(&mut peer.rx_buf, &mut self.rx_spare);
         }
         let mut close = !read_into_buf_available(peer, peer_id, &mut self.rx_scratch, !drain_eof);
         // Own this buffer locally so borrowed payloads survive registry mutation.
         // The connection remains live until the poll loop's deferred reaper.
-        let mut bytes = std::mem::take(&mut peer.rx_buf);
+        let mut bytes = core::mem::take(&mut peer.rx_buf);
         let start = peer.rx_abs;
         let mut consumed = 0;
         while bytes.len() - consumed >= RX_FD_WINDOW {
@@ -703,7 +731,7 @@ impl Broker {
                     frame,
                     fd: None,
                 } => {
-                    let mut bytes = std::mem::take(&mut self.tx_scratch);
+                    let mut bytes = core::mem::take(&mut self.tx_scratch);
                     Codec::write_frame_into(&frame, &mut bytes);
                     while let Some(Action::SendTo {
                         peer_id: next,
@@ -730,7 +758,7 @@ impl Broker {
     fn apply_action(&mut self, action: Action) {
         match action {
             Action::SendTo { peer_id, frame, fd } => {
-                let mut bytes = std::mem::take(&mut self.tx_scratch);
+                let mut bytes = core::mem::take(&mut self.tx_scratch);
                 Codec::write_frame_into(&frame, &mut bytes);
                 match fd {
                     Some(fd) => self.send_encoded_with_fd(peer_id, &bytes, fd),
@@ -743,7 +771,7 @@ impl Broker {
                 template,
                 obj_id,
             } => {
-                let mut bytes = std::mem::take(&mut self.tx_scratch);
+                let mut bytes = core::mem::take(&mut self.tx_scratch);
                 template.write_into(obj_id, &mut bytes);
                 self.send_encoded(peer_id, &bytes);
                 self.tx_scratch = bytes;
@@ -759,7 +787,7 @@ impl Broker {
     /// `poll_once` drain it. The common case (uncontended kernel
     /// buffer) costs zero extra syscalls vs. always-buffer.
     fn enqueue_to_peer(&mut self, peer_id: PeerId, frame: &Frame) {
-        let mut bytes = std::mem::take(&mut self.tx_scratch);
+        let mut bytes = core::mem::take(&mut self.tx_scratch);
         Codec::write_frame_into(frame, &mut bytes);
         self.send_encoded(peer_id, &bytes);
         self.tx_scratch = bytes;
@@ -849,7 +877,7 @@ impl Broker {
         }
         peer.tx_fds.push_back((peer.tx_enq_abs, fd));
         if peer.tx_buf.capacity() == 0 {
-            std::mem::swap(&mut peer.tx_buf, &mut self.tx_spare);
+            core::mem::swap(&mut peer.tx_buf, &mut self.tx_spare);
         }
         peer.enqueue(bytes);
         self.tx_ready.insert(peer_id);
@@ -915,7 +943,7 @@ impl Broker {
             return;
         }
         if peer.tx_buf.capacity() == 0 {
-            std::mem::swap(&mut peer.tx_buf, &mut self.tx_spare);
+            core::mem::swap(&mut peer.tx_buf, &mut self.tx_spare);
         }
         peer.enqueue(bytes);
         self.tx_ready.insert(peer_id);
@@ -957,7 +985,7 @@ impl Broker {
                     peer.tx_buf.shrink_to(4096);
                 }
                 if peer.tx_buf.capacity() > self.tx_spare.capacity() {
-                    std::mem::swap(&mut peer.tx_buf, &mut self.tx_spare);
+                    core::mem::swap(&mut peer.tx_buf, &mut self.tx_spare);
                 }
                 peer.tx_buf = VecDeque::new();
                 return;
@@ -1080,7 +1108,7 @@ impl Broker {
         // Broadcast `ubus.object.remove` for every named object actually
         // reaped (some may have been REMOVE_OBJECT'd already). The owner
         // is gone, so its own listeners were already purged above.
-        let dead_set: HashSet<ObjectId> = dead_objs.iter().copied().collect();
+        let dead_set: BTreeSet<ObjectId> = dead_objs.iter().copied().collect();
         for (obj_id, path) in &reaped_named {
             if dead_set.contains(obj_id) {
                 let actions =
@@ -1130,7 +1158,7 @@ impl Drop for Broker {
                 log::warn!(
                     "ubusd: drop unlink {} failed: {}",
                     self.config.socket_path,
-                    io::Error::from_raw_os_error(e.raw_os_error()),
+                    crate::format_errno(e),
                 );
             }
         }
@@ -1268,7 +1296,7 @@ fn peek_descriptor_free_bytes(fd: &OwnedFd, bytes: &mut [u8]) -> Result<Option<u
         iov_len: bytes.len(),
     };
     // SAFETY: msghdr is plain data; every pointer refers to a live local buffer.
-    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    let mut msg: libc::msghdr = unsafe { core::mem::zeroed() };
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
     msg.msg_control = control.as_mut_ptr().cast();
@@ -1276,11 +1304,7 @@ fn peek_descriptor_free_bytes(fd: &OwnedFd, bytes: &mut [u8]) -> Result<Option<u
     // SAFETY: the buffers outlive the call and their lengths are exact.
     let received = unsafe { libc::recvmsg(fd.as_raw_fd(), &mut msg, libc::MSG_PEEK) };
     if received < 0 {
-        return Err(Errno::from_raw_os_error(
-            std::io::Error::last_os_error()
-                .raw_os_error()
-                .unwrap_or(libc::EIO),
-        ));
+        return Err(crate::last_errno());
     }
     let ancillary = msg.msg_controllen > 0 || msg.msg_flags & libc::MSG_CTRUNC != 0;
     Ok((!ancillary).then_some(received as usize))
@@ -1435,6 +1459,8 @@ fn read_into_buf_available(
 
 enum PeerCredentials {
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    PrivateOwner { uid: u32, gid: u32 },
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
     Resolved {
         uid: u32,
         gid: u32,
@@ -1456,7 +1482,7 @@ fn accept_peer_credentials(credentials: &PeerCredentials, has_peer_uid_override:
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
     {
         match credentials {
-            PeerCredentials::Resolved { .. } => true,
+            PeerCredentials::PrivateOwner { .. } | PeerCredentials::Resolved { .. } => true,
             PeerCredentials::ResolutionFailed => has_peer_uid_override,
         }
     }
@@ -1474,12 +1500,37 @@ fn accept_peer_credentials(credentials: &PeerCredentials, has_peer_uid_override:
 /// client identity. Calling libc keeps that interposability property;
 /// a raw-syscall credential read would bypass the shim and make the
 /// two brokers observe different users under test.
-fn accepted_peer_cred(fd: &OwnedFd) -> PeerCredentials {
-    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+fn accepted_peer_cred(fd: &OwnedFd, owner_uid: Option<u32>) -> PeerCredentials {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let Some((uid, gid, pid)) = socket_peer_ids(fd) else {
+            return PeerCredentials::ResolutionFailed;
+        };
+        if owner_uid == Some(uid) {
+            return PeerCredentials::PrivateOwner { uid, gid };
+        }
+        let Some(user) = user_name(uid) else {
+            return PeerCredentials::ResolutionFailed;
+        };
+        let Some(group) = group_name(gid) else {
+            return PeerCredentials::ResolutionFailed;
+        };
+        PeerCredentials::Resolved {
+            uid,
+            gid,
+            user,
+            group,
+            extra_gids: supplementary_gids(pid),
+        }
+    }
+    #[cfg(target_os = "macos")]
     {
         let Some((uid, gid, extra_gids)) = peer_identity(fd) else {
             return PeerCredentials::ResolutionFailed;
         };
+        if owner_uid == Some(uid) {
+            return PeerCredentials::PrivateOwner { uid, gid };
+        }
         let Some(user) = user_name(uid) else {
             return PeerCredentials::ResolutionFailed;
         };
@@ -1496,25 +1547,17 @@ fn accepted_peer_cred(fd: &OwnedFd) -> PeerCredentials {
     }
     #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
     {
-        let _ = fd;
+        let _ = (fd, owner_uid);
         PeerCredentials::NotApplicable
     }
-}
-
-/// Peer uid, gid and supplementary groups. Linux and Android use SO_PEERCRED
-/// and the peer's proc status, as upstream does.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn peer_identity(fd: &OwnedFd) -> Option<(u32, u32, Vec<u32>)> {
-    let (uid, gid, pid) = socket_peer_ids(fd)?;
-    Some((uid, gid, supplementary_gids(pid)))
 }
 
 /// macOS reports the peer's uid and up to 16 groups through LOCAL_PEERCRED;
 /// the first group is the effective gid, the rest are supplementary.
 #[cfg(target_os = "macos")]
 fn peer_identity(fd: &OwnedFd) -> Option<(u32, u32, Vec<u32>)> {
-    let mut cred = std::mem::MaybeUninit::<libc::xucred>::uninit();
-    let mut len = std::mem::size_of::<libc::xucred>() as libc::socklen_t;
+    let mut cred = core::mem::MaybeUninit::<libc::xucred>::uninit();
+    let mut len = core::mem::size_of::<libc::xucred>() as libc::socklen_t;
     // SAFETY: getsockopt writes at most `len` bytes into the xucred buffer.
     let rc = unsafe {
         libc::getsockopt(
@@ -1525,7 +1568,7 @@ fn peer_identity(fd: &OwnedFd) -> Option<(u32, u32, Vec<u32>)> {
             &mut len,
         )
     };
-    if rc != 0 || len < std::mem::size_of::<libc::xucred>() as libc::socklen_t {
+    if rc != 0 || len < core::mem::size_of::<libc::xucred>() as libc::socklen_t {
         return None;
     }
     // SAFETY: getsockopt succeeded and filled the complete structure.
@@ -1539,8 +1582,8 @@ fn peer_identity(fd: &OwnedFd) -> Option<(u32, u32, Vec<u32>)> {
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn socket_peer_ids(fd: &OwnedFd) -> Option<(libc::uid_t, libc::gid_t, libc::pid_t)> {
-    let mut cred = std::mem::MaybeUninit::<libc::ucred>::uninit();
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let mut cred = core::mem::MaybeUninit::<libc::ucred>::uninit();
+    let mut len = core::mem::size_of::<libc::ucred>() as libc::socklen_t;
     let rc = unsafe {
         libc::getsockopt(
             fd.as_raw_fd(),
@@ -1550,7 +1593,7 @@ fn socket_peer_ids(fd: &OwnedFd) -> Option<(libc::uid_t, libc::gid_t, libc::pid_
             &mut len,
         )
     };
-    if rc != 0 || len < std::mem::size_of::<libc::ucred>() as libc::socklen_t {
+    if rc != 0 || len < core::mem::size_of::<libc::ucred>() as libc::socklen_t {
         return None;
     }
     let cred = unsafe { cred.assume_init() };
@@ -1562,14 +1605,14 @@ fn socket_peer_ids(fd: &OwnedFd) -> Option<(libc::uid_t, libc::gid_t, libc::pid_
 /// compatibility children can substitute this one process-local fixture.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn supplementary_gids(pid: libc::pid_t) -> Vec<u32> {
-    let path = std::ffi::CString::new(format!("/proc/{pid}/status")).expect("numeric proc path");
+    let path = CString::new(format!("/proc/{pid}/status")).expect("numeric proc path");
     let file = unsafe { libc::fopen(path.as_ptr(), c"r".as_ptr()) };
     if file.is_null() {
         return Vec::new();
     }
     // A fixed fgets buffer can split a decimal token and grant a different
     // numeric GID. Read the complete record before applying the group cap.
-    let mut line = std::ptr::null_mut();
+    let mut line = core::ptr::null_mut();
     let mut capacity = 0;
     let mut groups = Vec::new();
     loop {
@@ -1579,16 +1622,16 @@ fn supplementary_gids(pid: libc::pid_t) -> Vec<u32> {
         if read < 0 {
             break;
         }
-        let bytes = unsafe { std::slice::from_raw_parts(line.cast::<u8>(), read as usize) };
+        let bytes = unsafe { core::slice::from_raw_parts(line.cast::<u8>(), read as usize) };
         let Some(rest) = bytes.strip_prefix(b"Groups:") else {
             continue;
         };
         // strtoul mirrors upstream's whitespace, overflow and stopping rules.
         let mut p = unsafe { line.add(bytes.len() - rest.len()) };
         while unsafe { *p } != 0 && groups.len() < 64 {
-            let mut end = std::ptr::null_mut();
+            let mut end = core::ptr::null_mut();
             let gid = unsafe { libc::strtoul(p, &mut end, 10) };
-            if std::ptr::eq(p, end) {
+            if core::ptr::eq(p, end) {
                 break;
             }
             groups.push(gid as u32);
@@ -1605,8 +1648,8 @@ fn supplementary_gids(pid: libc::pid_t) -> Vec<u32> {
 
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 fn user_name(uid: libc::uid_t) -> Option<String> {
-    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
-    let mut result = std::ptr::null_mut();
+    let mut pwd = core::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut result = core::ptr::null_mut();
     let mut buf = vec![0u8; nss_buf_size(libc::_SC_GETPW_R_SIZE_MAX)];
     let rc = unsafe {
         libc::getpwuid_r(
@@ -1626,8 +1669,8 @@ fn user_name(uid: libc::uid_t) -> Option<String> {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn group_name(gid: libc::gid_t) -> Option<String> {
-    let mut grp = std::mem::MaybeUninit::<libc::group>::uninit();
-    let mut result = std::ptr::null_mut();
+    let mut grp = core::mem::MaybeUninit::<libc::group>::uninit();
+    let mut result = core::ptr::null_mut();
     let mut buf = vec![0u8; nss_buf_size(libc::_SC_GETGR_R_SIZE_MAX)];
     let rc = unsafe {
         libc::getgrgid_r(
@@ -1999,6 +2042,34 @@ mod tests {
         };
 
         assert!(accept_peer_credentials(&credentials, false));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    #[test]
+    fn private_owner_credentials_are_accepted_without_nss_names() {
+        let credentials = PeerCredentials::PrivateOwner {
+            uid: 10123,
+            gid: 10123,
+        };
+        assert!(accept_peer_credentials(&credentials, false));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    #[test]
+    fn private_owner_cannot_configure_world_access_or_a_different_owner() {
+        let owner = rustix::process::geteuid().as_raw();
+        assert!(Broker::bind(Config {
+            owner_uid: Some(owner),
+            socket_mode: 0o666,
+            ..Config::default()
+        })
+        .is_err());
+        assert!(Broker::bind(Config {
+            owner_uid: Some(owner.wrapping_add(1)),
+            socket_mode: 0o600,
+            ..Config::default()
+        })
+        .is_err());
     }
 
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]

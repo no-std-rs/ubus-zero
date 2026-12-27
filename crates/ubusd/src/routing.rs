@@ -16,7 +16,10 @@
 //! [`PeerId::new`] / [`ObjectId::new`] at the wire boundary; from
 //! there on the type system enforces axis discipline.
 
-use std::sync::Arc;
+use alloc::string::{String, ToString};
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
 
 use rustix::fd::OwnedFd;
 
@@ -1181,6 +1184,7 @@ mod tests {
     use super::*;
     use crate::acl::{AccessGrant, AclEntry, Pattern};
     use crate::peer::Peer;
+    use alloc::borrow::ToOwned;
     use ubus::envelope::{iter_attrs, unwrap as unwrap_envelope, EnvBuilder};
     use ubus::wire::{Header, PROTO_VERSION};
 

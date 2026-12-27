@@ -7,8 +7,10 @@
 //! `EAGAIN`. POLLOUT is then re-armed by [`crate::broker`] until the
 //! buffer drains.
 
-use std::collections::VecDeque;
-use std::sync::Arc;
+use alloc::collections::VecDeque;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
 
 use rustix::fd::OwnedFd;
 use ubus::wire::MAX_MSG_LEN;

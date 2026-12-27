@@ -4,11 +4,13 @@
 //! peer credentials onto [`Cred`] and decides where each protocol operation
 //! should be checked.
 
-use std::ffi::CString;
-use std::fs;
-use std::io;
-use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use alloc::ffi::CString;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+
+use rustix::fs::{Dir, Mode, OFlags};
+use rustix::io::Errno;
 
 use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
@@ -156,6 +158,26 @@ pub fn apply_reload(current: AclRegistry, load: AclLoad) -> (AclRegistry, bool) 
 }
 
 impl AclRegistry {
+    /// Explicitly trust the kernel UID owning a private application broker.
+    /// Numeric identity does not depend on an NSS account for Android app UIDs.
+    pub fn grant_private_owner(&mut self, uid: u32) {
+        self.entries.push(AclEntry {
+            user: None,
+            group: None,
+            uid: Some(uid),
+            gid: None,
+            publish: vec![Pattern::parse("*")],
+            subscribe: vec![Pattern::parse("*")],
+            listen: vec![Pattern::parse("*")],
+            send: vec![Pattern::parse("*")],
+            access: vec![AccessGrant {
+                object: Pattern::parse("*"),
+                methods: Some(vec!["*".into()]),
+                priv_blob: None,
+            }],
+        });
+    }
+
     pub fn check(&self, cred: &Cred, path: &str, op: AclOp, method: Option<&str>) -> bool {
         if cred.uid == Some(0) {
             return true;
@@ -195,23 +217,55 @@ impl AclRegistry {
     /// Individual files are intentionally best-effort: invalid ACL material
     /// never prevents the broker from starting with the remaining entries.
     pub fn load_dir(dir: &str) -> AclLoad {
-        let mut files = match fs::read_dir(dir) {
-            Ok(entries) => entries.filter_map(Result::ok).collect::<Vec<_>>(),
+        let dir_fd = match rustix::fs::open(
+            dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
             Err(error) => {
-                log::warn!("ubusd: unable to read ACL directory {dir}: {error}");
+                log::warn!(
+                    "ubusd: unable to read ACL directory {dir}: {}",
+                    crate::format_errno(error)
+                );
                 return AclLoad::default();
             }
         };
-        files.retain(|entry| entry.path().extension().is_some_and(|ext| ext == "json"));
-        files.sort_by_key(|entry| entry.file_name());
+        let entries = match Dir::new(dir_fd) {
+            Ok(entries) => entries,
+            Err(error) => {
+                log::warn!(
+                    "ubusd: unable to read ACL directory {dir}: {}",
+                    crate::format_errno(error)
+                );
+                return AclLoad::default();
+            }
+        };
+        let mut files: Vec<Vec<u8>> = entries
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_bytes().to_vec())
+            .filter(|name| {
+                name.strip_suffix(b".json")
+                    .is_some_and(|stem| !stem.is_empty())
+            })
+            .collect();
+        files.sort();
 
         let had_candidates = !files.is_empty();
         let mut registry = Self::default();
-        for entry in files {
-            let path = entry.path();
+        for name in files {
+            let mut path = Vec::with_capacity(dir.len() + 1 + name.len());
+            path.extend_from_slice(dir.as_bytes());
+            if !path.ends_with(b"/") {
+                path.push(b'/');
+            }
+            path.extend_from_slice(&name);
             match load_one(&path) {
                 Ok(entries) => registry.entries.extend(entries),
-                Err(error) => log::warn!("ubusd: skipping ACL file {}: {error}", path.display()),
+                Err(error) => log::warn!(
+                    "ubusd: skipping ACL file {}: {error}",
+                    String::from_utf8_lossy(&path)
+                ),
             }
         }
         AclLoad {
@@ -251,24 +305,38 @@ impl AclRegistry {
 pub(crate) enum AclError {
     #[error("path contains an interior NUL")]
     InvalidPath,
-    #[error("stat failed: {0}")]
-    Stat(#[source] io::Error),
+    #[error("stat failed: {}", crate::format_errno(*.0))]
+    Stat(Errno),
     #[error("ACL file is not a root-owned regular file without group/other write or other execute permission")]
     UnsafeFile,
-    #[error("read failed: {0}")]
-    Read(#[source] io::Error),
+    #[error("read failed: {}", crate::format_errno(*.0))]
+    Read(Errno),
     #[error("JSON parse failed: {0}")]
     Json(#[from] serde_json::Error),
 }
 
-fn load_one(path: &Path) -> Result<Vec<AclEntry>, AclError> {
+fn read_all(path: &core::ffi::CStr) -> Result<Vec<u8>, Errno> {
+    let file = rustix::fs::open(path, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())?;
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match rustix::io::read(&file, &mut chunk) {
+            Ok(0) => return Ok(bytes),
+            Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+            Err(Errno::INTR) => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn load_one(path: &[u8]) -> Result<Vec<AclEntry>, AclError> {
     // Use libc::stat rather than std metadata so the stat_spoof test shim
     // interposes this Rust implementation just as it does upstream ubusd.
-    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| AclError::InvalidPath)?;
+    let c_path = CString::new(path).map_err(|_| AclError::InvalidPath)?;
     let mut stat = core::mem::MaybeUninit::<libc::stat>::uninit();
     let result = unsafe { libc::stat(c_path.as_ptr(), stat.as_mut_ptr()) };
     if result != 0 {
-        return Err(AclError::Stat(io::Error::last_os_error()));
+        return Err(AclError::Stat(crate::last_errno()));
     }
     let stat = unsafe { stat.assume_init() };
     if (stat.st_mode & libc::S_IFMT) != libc::S_IFREG
@@ -279,7 +347,7 @@ fn load_one(path: &Path) -> Result<Vec<AclEntry>, AclError> {
         return Err(AclError::UnsafeFile);
     }
 
-    let bytes = fs::read(path).map_err(AclError::Read)?;
+    let bytes = read_all(c_path.as_c_str()).map_err(AclError::Read)?;
     let entries = parse_file(&bytes)?;
     Ok(entries
         .into_iter()
@@ -293,7 +361,7 @@ fn load_one(path: &Path) -> Result<Vec<AclEntry>, AclError> {
                 log::warn!(
                     "ubusd: skipping ACL for unknown {} {name} in {}",
                     if is_group { "group" } else { "user" },
-                    path.display()
+                    String::from_utf8_lossy(path)
                 );
                 return None;
             };
@@ -700,6 +768,7 @@ fn resolve_name(name: &str, group: bool) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::format;
 
     fn entry(user: Option<&str>, group: Option<&str>) -> AclEntry {
         AclEntry {
@@ -736,6 +805,42 @@ mod tests {
         assert!(Pattern::parse("example.*").matches("example.modem"));
         assert!(!Pattern::parse("exam?le.*").matches("example.modem"));
         assert!(Pattern::parse("cell*ctl.*").matches("cell*ctl.modem"));
+    }
+
+    #[test]
+    fn private_owner_uses_exact_numeric_identity_without_granting_other_apps() {
+        let owner = Cred {
+            uid: Some(10123),
+            gid: Some(10123),
+            ..Cred::default()
+        };
+        let other = Cred {
+            uid: Some(10124),
+            gid: Some(10123),
+            ..Cred::default()
+        };
+        let mut registry = AclRegistry::default();
+        assert!(!registry.check(&owner, "rzero.session", AclOp::Publish, None));
+        registry.grant_private_owner(10123);
+        for operation in [
+            AclOp::Publish,
+            AclOp::Subscribe,
+            AclOp::Listen,
+            AclOp::Send,
+            AclOp::Access,
+        ] {
+            assert!(registry.check(&owner, "rzero.session", operation, Some("status")));
+            assert!(!registry.check(&other, "rzero.session", operation, Some("status")));
+        }
+        assert!(registry.check(
+            &Cred {
+                uid: Some(0),
+                ..Cred::default()
+            },
+            "rzero.session",
+            AclOp::Publish,
+            None
+        ));
     }
 
     #[test]
@@ -1001,6 +1106,22 @@ mod tests {
         let load = AclRegistry::load_dir(path.to_str().expect("temp path is utf-8"));
         assert!(load.registry.entries.is_empty());
         assert!(!load.had_candidates);
+    }
+
+    #[test]
+    fn load_dir_detects_json_candidates_and_ignores_other_entries() {
+        let dir = std::env::temp_dir().join(format!("ubusd-acl-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp acl dir");
+        std::fs::write(dir.join("ignore.txt"), b"{}").expect("write txt");
+        std::fs::write(dir.join(".json"), b"{}").expect("write dot-json");
+        let without_candidates = AclRegistry::load_dir(dir.to_str().expect("utf-8 temp dir"));
+        assert!(!without_candidates.had_candidates);
+
+        std::fs::write(dir.join("candidate.json"), b"{}").expect("write json");
+        let with_candidates = AclRegistry::load_dir(dir.to_str().expect("utf-8 temp dir"));
+        assert!(with_candidates.had_candidates);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
