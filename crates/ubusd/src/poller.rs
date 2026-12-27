@@ -1,9 +1,10 @@
 //! Level-triggered Linux readiness keyed by monotonic peer IDs, never fd numbers.
 use crate::registry::PeerId;
+use alloc::vec::Vec;
+use core::mem::MaybeUninit;
 use rustix::event::{epoll, PollFlags, Timespec};
 use rustix::fd::OwnedFd;
 use rustix::io;
-use std::mem::MaybeUninit;
 
 pub(crate) struct Poller(OwnedFd);
 

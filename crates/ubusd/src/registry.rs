@@ -27,9 +27,11 @@
 //! the broker's reserved address on the wire — it is never a valid
 //! routing target.
 
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::string::String;
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
 use core::num::NonZeroU32;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Arc, Weak};
 
 use crate::broker::BrokerError;
 use crate::peer::Peer;
@@ -127,7 +129,7 @@ pub struct PeerTable {
     /// `id_to_slot` map below is the single source of truth for
     /// peer-id → slot resolution.
     slots: Vec<Option<Peer>>,
-    id_to_slot: HashMap<PeerId, usize>,
+    id_to_slot: BTreeMap<PeerId, usize>,
     next_id: NonZeroU32,
 }
 
@@ -135,7 +137,7 @@ impl Default for PeerTable {
     fn default() -> Self {
         Self {
             slots: Vec::new(),
-            id_to_slot: HashMap::new(),
+            id_to_slot: BTreeMap::new(),
             next_id: FIRST_PEER_ID.0,
         }
     }
@@ -217,13 +219,13 @@ pub struct ObjectRegistry {
     /// here so the disconnect reaper can drop `path → obj-id`
     /// without a reverse scan. Anonymous objects have no path and
     /// therefore never enter LOOKUP list-all.
-    by_id: HashMap<ObjectId, ObjectEntry>,
+    by_id: BTreeMap<ObjectId, ObjectEntry>,
     by_path: BTreeMap<String, ObjectId>,
     /// Live named registrations per owner. Monotonic IDs preserve upstream's
     /// newest-first order without retaining deleted registration history.
-    named_by_owner: HashMap<PeerId, BTreeSet<ObjectId>>,
+    named_by_owner: BTreeMap<PeerId, BTreeSet<ObjectId>>,
     // Weak entries index live types without retaining removed signatures.
-    types: HashMap<ObjectId, Weak<ObjectType>>,
+    types: BTreeMap<ObjectId, Weak<ObjectType>>,
     /// Crate-visible only so the routing-test for AddObject exhaustion
     /// can fast-forward the allocator to its overflow boundary; not
     /// part of any public API.
@@ -239,10 +241,10 @@ impl Default for ObjectRegistry {
 impl ObjectRegistry {
     pub fn new() -> Self {
         Self {
-            by_id: HashMap::new(),
+            by_id: BTreeMap::new(),
             by_path: BTreeMap::new(),
-            named_by_owner: HashMap::new(),
-            types: HashMap::new(),
+            named_by_owner: BTreeMap::new(),
+            types: BTreeMap::new(),
             next_id: FIRST_OBJ_ID.0,
         }
     }
@@ -367,8 +369,8 @@ impl ObjectRegistry {
     pub fn any_path_with_prefix(&self, prefix: &str) -> bool {
         self.by_path
             .range::<str, _>((
-                std::ops::Bound::Included(prefix),
-                std::ops::Bound::Unbounded,
+                core::ops::Bound::Included(prefix),
+                core::ops::Bound::Unbounded,
             ))
             .next()
             .is_some_and(|(path, _)| path.starts_with(prefix))
@@ -390,8 +392,8 @@ impl ObjectRegistry {
     ) -> impl Iterator<Item = (ObjectId, &'a str, &'a ObjectType)> {
         self.by_path
             .range::<str, _>((
-                std::ops::Bound::Included(prefix),
-                std::ops::Bound::Unbounded,
+                core::ops::Bound::Included(prefix),
+                core::ops::Bound::Unbounded,
             ))
             .take_while(move |(path, _)| path.starts_with(prefix))
             .filter_map(|(path, id)| {
@@ -487,7 +489,7 @@ pub struct SubscriberRegistry {
     /// `ubus_context`, so two subscriber objects on the same connection
     /// are two distinct entries: both ids appear in the NOTIFY ack and
     /// both receive fan-out.
-    by_obj: HashMap<ObjectId, Vec<Subscription>>,
+    by_obj: BTreeMap<ObjectId, Vec<Subscription>>,
 }
 
 impl SubscriberRegistry {
@@ -814,6 +816,7 @@ impl EventRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     #[test]
     fn shared_type_index_is_reclaimed_after_each_registration_cycle() {

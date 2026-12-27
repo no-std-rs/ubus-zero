@@ -14,6 +14,11 @@ include = ["/Cargo.toml", "/README.md", "/LICENSE", "/NOTICE", "/build.rs", "/sr
 path = "src/lib.rs"
 
 [features]
+default = ["std"]
+# Enables the standalone `ubusd` binary, `From<std::io::Error> for BrokerError`,
+# and human-readable `std::io::Error` formatting for OS errnos. Disable with
+# `default-features = false` to embed `Broker` in a `#![no_std]` + `alloc` host.
+std = []
 # `testing` compiles the in-process write-governor seam (`Config::
 # tx_governor`) that pins the deterministic tx-backpressure shed point
 # for `slow_subscriber_evicted_when_tx_buf_caps`. Zero cost otherwise.
@@ -24,18 +29,19 @@ testing = []
 [[bin]]
 name = "ubusd"
 path = "src/main.rs"
+required-features = ["std"]
 
 [dependencies]
 # Reuse the workspace wire codec / envelope / blob — the broker is a
 # routing shell on top of the same byte format the client/server speak.
 ubus      = { package = "ubus-zero", path = "../..", version = "0.1.0" }
 # `event` for poll(2), `net` for accept/recv/send/bind_unix/listen,
-# `fs` for unlink/chmod. We deliberately do NOT enable `std` here:
+# `fs` for unlink/chmod/dir reads. We deliberately do NOT enable `std` here:
 # Cargo's workspace-wide feature unification would otherwise turn
 # rustix-with-std on for the no_std protocol crate too.
 rustix    = { version = "1.1", default-features = false, features = ["alloc", "net", "fs", "event", "process", "time"] }
 log       = { version = "0.4", default-features = false }
-libc      = "0.2"
+libc      = { version = "0.2", default-features = false }
 serde     = { version = "1", default-features = false, features = ["alloc", "derive"] }
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
 thiserror = { version = "2", default-features = false }

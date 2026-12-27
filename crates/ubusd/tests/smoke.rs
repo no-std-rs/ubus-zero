@@ -2708,3 +2708,69 @@ fn event_fanout_uses_one_global_seq_counter() {
 
     shutdown(stop, h);
 }
+
+/// A `0o600` private broker configured with `owner_uid` allows the process's
+/// real effective UID to register objects and invoke methods without any
+/// testing credential override or ACL directory.
+#[test]
+fn real_owner_can_register_and_invoke_without_credential_overrides() {
+    use ubus::blobmsg::{lookup, BlobMsgTable, BlobValue};
+    use ubus::server::{DispatchOutcome, UbusConnection, UbusObject};
+
+    let path = unique_socket_path("ubusd-private-owner");
+    let owner = rustix::process::geteuid().as_raw();
+    let cfg = Config {
+        socket_path: path.to_str().unwrap().into(),
+        socket_mode: 0o600,
+        owner_uid: Some(owner),
+        ..Config::default()
+    };
+    let mut broker = Broker::bind(cfg).expect("bind private owner broker");
+    let stop = Arc::new(AtomicBool::new(false));
+    let running = stop.clone();
+    let path_clone = path.clone();
+    let handle = thread::spawn(move || {
+        while !running.load(Ordering::Acquire) {
+            broker.poll_once(10).expect("poll_once");
+        }
+        let _ = std::fs::remove_file(&path_clone);
+    });
+
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+    let provider_path = path.clone();
+    let provider = thread::spawn(move || {
+        let transport = StdTransport::connect(&provider_path);
+        let object = UbusObject::new("example.private.owner").method("status", |_| {
+            Ok(BlobMsgTable::build(|b| b.put_bool(Some("ok"), true)))
+        });
+        let mut conn = UbusConnection::connect_and_register(transport, object)
+            .expect("owner registers object");
+        ready_tx.send(()).unwrap();
+        let deadline = Instant::now() + RECV_TIMEOUT;
+        loop {
+            match conn.poll_one().expect("poll_one") {
+                DispatchOutcome::Handled => break,
+                DispatchOutcome::Idle | DispatchOutcome::Ignored(_) => {
+                    assert!(Instant::now() < deadline, "provider invocation timed out");
+                    thread::sleep(Duration::from_millis(1));
+                }
+                outcome => panic!("provider dispatch failed: {outcome:?}"),
+            }
+        }
+    });
+
+    ready_rx.recv_timeout(RECV_TIMEOUT).expect("provider ready");
+    let mut client = UbusClient::connect(StdTransport::connect(&path)).expect("owner connects");
+    let id = client
+        .lookup("example.private.owner")
+        .expect("owner looks up object");
+    let reply = client
+        .invoke(id, "status", &BlobMsgTable::empty())
+        .expect("owner invokes method");
+    assert_eq!(
+        lookup(&reply, "ok").and_then(|attr| attr.value().ok()),
+        Some(BlobValue::Int8(1))
+    );
+    provider.join().expect("provider exited cleanly");
+    shutdown(stop, handle);
+}

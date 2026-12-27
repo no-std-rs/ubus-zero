@@ -138,6 +138,7 @@ pub(crate) fn test_pipe_nonblock() -> (OwnedFd, OwnedFd) {
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
+    use alloc::format;
 
     #[test]
     fn accepted_sockets_suppress_sigpipe() {
