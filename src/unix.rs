@@ -5,7 +5,7 @@
 #[cfg(feature = "unix")]
 mod allocated;
 #[cfg(feature = "unix")]
-pub use allocated::UnixUbusTransport;
+pub use allocated::{clock_now_ns, DeadlineClock, UnixUbusTransport};
 
 use crate::wire::{Codec, HEADER_SIZE};
 use rustix::{fd::BorrowedFd, io::Errno, net::SendFlags};
